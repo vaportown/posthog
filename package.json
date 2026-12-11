@@ -11,11 +11,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hraness/posthog.git"
+    "url": "git+https://github.com/vaportown/posthog.git"
   },
-  "homepage": "https://github.com/hraness/posthog#readme",
+  "homepage": "https://github.com/vaportown/posthog#readme",
   "bugs": {
-    "url": "https://github.com/hraness/posthog/issues"
+    "url": "https://github.com/vaportown/posthog/issues"
   },
   "keywords": [
     "analytics",
