@@ -1,7 +1,7 @@
 {
   "contract": "hraness.portfolio-inventory/v1",
   "formatVersion": 1,
-  "repository": "hraness/posthog",
+  "repository": "vaportown/posthog",
   "components": [
     {
       "kind": "package",
@@ -18,7 +18,7 @@
     {
       "component": "@hraness/analytics",
       "packageName": "@hraness/analytics",
-      "repository": "hraness/posthog"
+      "repository": "vaportown/posthog"
     }
   ]
 }

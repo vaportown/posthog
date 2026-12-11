@@ -1,9 +1,9 @@
 # @hraness/analytics
 
-[![CI](https://img.shields.io/github/actions/workflow/status/hraness/posthog/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/hraness/posthog/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/hraness/posthog?style=flat-square&label=release)](https://github.com/hraness/posthog/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/vaportown/posthog/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vaportown/posthog/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vaportown/posthog?style=flat-square&label=release)](https://github.com/vaportown/posthog/releases/latest)
 [![Node](https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
-[![License](https://img.shields.io/github/license/hraness/posthog?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/github/license/vaportown/posthog?style=flat-square)](LICENSE)
 
 ## One analytics standard for every surface
 
@@ -52,7 +52,7 @@ This repository does not publish the package to npm. Pin the immutable GitHub Re
 ```json
 {
   "dependencies": {
-    "@hraness/analytics": "https://github.com/hraness/posthog/releases/download/v1.2.2/hraness-analytics-1.2.2.tgz"
+    "@hraness/analytics": "https://github.com/vaportown/posthog/releases/download/v1.2.2/hraness-analytics-1.2.2.tgz"
   }
 }
 ```
@@ -63,7 +63,7 @@ Each release also carries a `SHA256SUMS` file. The package needs Node 24 or late
 For a Mac or iOS app, add the repository as a Swift package from the `v1.2.2` tag:
 
 ```swift
-.package(url: "https://github.com/hraness/posthog.git", from: "1.2.2")
+.package(url: "https://github.com/vaportown/posthog.git", from: "1.2.2")
 ```
 
 The Swift package ([`Package.swift`](Package.swift)) depends only on Foundation, plus AppKit for the consent sheet.
