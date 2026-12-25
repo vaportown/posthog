@@ -3,12 +3,84 @@ var CAMPAIGNS = ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_co
 var REFS = ["ref", "via"];
 var CLICK_IDS = ["gclid", "fbclid", "msclkid"];
 var TRACKING = [...REFS, ...CAMPAIGNS, ...CLICK_IDS];
+var LABEL = /^[a-z0-9._-]+$/u;
+function campaignLabel(value) {
+  if (typeof value !== "string")
+    return;
+  const label = value.trim().toLowerCase();
+  return label.length > 0 && LABEL.test(label) ? label.slice(0, 60) : undefined;
+}
 function refLabel(value) {
   const label = typeof value === "string" ? value.trim().toLowerCase() : "";
   return /^[a-z0-9._-]{1,40}$/u.test(label) ? label : undefined;
 }
 var ARRIVAL_GLOBAL = "__hranessArrival";
 var ARRIVAL_SCRIPT = `window.${ARRIVAL_GLOBAL}=window.${ARRIVAL_GLOBAL}||{path:location.pathname,search:location.search,referrer:document.referrer};`;
+function matchRoute(path, patterns) {
+  const segments = path.split("/").filter(Boolean);
+  for (const pattern of patterns) {
+    const parts = pattern.split("/").filter(Boolean);
+    let matched = true;
+    for (let index = 0;index < parts.length; index += 1) {
+      const part = parts[index] ?? "";
+      if (part === "*")
+        return pattern;
+      const segment = segments[index];
+      if (segment === undefined) {
+        matched = false;
+        break;
+      }
+      if (part.includes(":")) {
+        const [prefix = ""] = part.split(":", 1);
+        if (!segment.startsWith(prefix)) {
+          matched = false;
+          break;
+        }
+        continue;
+      }
+      if (part !== segment) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched && parts.length === segments.length)
+      return pattern;
+  }
+  return;
+}
+function routePattern(path, patterns) {
+  return matchRoute(path, patterns) ?? path;
+}
+function cleanUrl(value, routes = []) {
+  const cut = value.indexOf("#");
+  const whole = cut < 0 ? value : value.slice(0, cut);
+  const at = whole.indexOf("?");
+  let base = at < 0 ? whole : whole.slice(0, at);
+  if (routes.length > 0) {
+    const match = /^(https?:\/\/[^/]+)?(\/[^?]*)?$/u.exec(base);
+    if (match)
+      base = (match[1] ?? "") + routePattern(match[2] ?? "/", routes);
+  }
+  if (at < 0)
+    return base;
+  const input = new URLSearchParams(whole.slice(at + 1));
+  const kept = new URLSearchParams;
+  for (const name of CAMPAIGNS) {
+    const label = campaignLabel(input.get(name));
+    if (label !== undefined)
+      kept.set(name, label);
+  }
+  for (const name of REFS) {
+    const label = refLabel(input.get(name));
+    if (label !== undefined)
+      kept.set(name, label);
+  }
+  const search = kept.toString();
+  return base + (search ? `?${search}` : "");
+}
+function cleanText(value, routes = []) {
+  return value.replace(/\b(data|blob):[^\s"')]+/giu, "$1:").replace(/https?:\/\/[^\s"')]+/giu, (url) => cleanUrl(url, routes));
+}
 
 // src/events.ts
 var SCHEMA = 2;
@@ -298,6 +370,18 @@ async function captureBody(config, input) {
     }
   };
 }
+var SERVER_EMAIL = /[^\s@<>()"',;:]{1,64}@[^\s@<>()"',;:]{1,255}\.[a-z]{2,}/giu;
+var SERVER_BEARER = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu;
+function sanitizeCaptureError(error, token) {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "Unknown capture error";
+  let text = cleanText(raw).replace(SERVER_EMAIL, "[email]").replace(SERVER_BEARER, "Bearer [redacted]");
+  if (token !== undefined && token !== "")
+    text = text.split(token).join("[redacted]");
+  const trimmed = text.trim();
+  if (trimmed === "")
+    return "Unknown capture error";
+  return trimmed.length > 200 ? `${trimmed.slice(0, 199)}…` : trimmed;
+}
 function capture(config, input, waitUntil) {
   if (config.token === undefined || config.token === "") {
     if (input instanceof Promise)
@@ -307,16 +391,52 @@ function capture(config, input, waitUntil) {
     return Promise.resolve();
   }
   const send = config.fetch ?? fetch;
-  return later(waitUntil, config.timeoutMs ?? 3000, async (signal) => {
-    const event = await (typeof input === "function" ? input() : input);
-    if (event === undefined)
+  const report = (error) => {
+    if (config.onError === undefined)
       return;
-    await send(`${(config.host ?? "https://us.i.posthog.com").replace(/\/$/u, "")}${CAPTURE_PATH}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(await captureBody(config, event)),
-      signal
-    });
+    try {
+      config.onError(error);
+    } catch {}
+  };
+  return later(waitUntil, config.timeoutMs ?? 3000, async (signal) => {
+    let event;
+    let body;
+    try {
+      event = await (typeof input === "function" ? input() : input);
+      if (event === undefined)
+        return;
+      body = JSON.stringify(await captureBody(config, event));
+    } catch (error) {
+      report({
+        kind: "input",
+        ...event === undefined ? {} : { event: event.event },
+        message: sanitizeCaptureError(error, config.token)
+      });
+      return;
+    }
+    let response;
+    try {
+      response = await send(`${(config.host ?? "https://us.i.posthog.com").replace(/\/$/u, "")}${CAPTURE_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        signal
+      });
+    } catch (error) {
+      report({ kind: "network", event: event.event, message: sanitizeCaptureError(error, config.token) });
+      return;
+    }
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {
+        return;
+      });
+      report({
+        kind: "http",
+        event: event.event,
+        status: response.status,
+        message: `PostHog capture failed with HTTP ${String(response.status)}`
+      });
+    }
   });
 }
 async function accountDistinctId(secret, account) {
@@ -710,4 +830,4 @@ export {
   CAPTURE_PATH
 };
 
-//# debugId=85D69E16D999FC8F64756E2164756E21
+//# debugId=B26D97259ED22C7B64756E2164756E21

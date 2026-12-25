@@ -661,6 +661,533 @@ function onPrivatePath(event) {
   return { ...event, properties };
 }
 
+// src/browser-observability.ts
+var EARLY_ERROR_LIMIT = 5;
+var EMAIL2 = /[^\s@<>()"',;:]{1,64}@[^\s@<>()"',;:]{1,255}\.[a-z]{2,}/giu;
+var BEARER = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu;
+var RELATIVE_PATH = /(?<=^|[\s("'])\/[^\s"')]+/gu;
+function scrubExceptionText(text, routes = [], maxLength = 500) {
+  const cleaned = cleanText(text, routes).replace(RELATIVE_PATH, (path) => cleanUrl(path, routes)).replace(EMAIL2, "[email]").replace(BEARER, "Bearer [redacted]").trim();
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1)}…` : cleaned;
+}
+var V8_PARENS = /^\s*at\s+(?:async\s+)?(.+?)\s+\((.+?):(\d+)(?::(\d+))?\)\s*$/u;
+var V8_BARE = /^\s*at\s+(?:async\s+)?(.+?):(\d+)(?::(\d+))?\s*$/u;
+var GECKO_WEBKIT = /^\s*(.*?)@(.+?):(\d+)(?::(\d+))?\s*$/u;
+var URL_SCHEME = /^([a-z][a-z0-9.+-]+):/iu;
+var APP_SCHEMES = new Set(["http", "https", "file", "blob", "app", "capacitor", "ionic", "webpack", "webpack-internal"]);
+function isAppFilename(filename) {
+  if (filename === undefined || filename === "" || filename === "<anonymous>")
+    return false;
+  const scheme = URL_SCHEME.exec(filename);
+  const name = scheme?.[1]?.toLowerCase();
+  return name === undefined || APP_SCHEMES.has(name);
+}
+function scrubFilename(raw, routes) {
+  const trimmed = raw.trim();
+  if (/^(?:https?:\/\/|\/)/iu.test(trimmed)) {
+    return cleanUrl(trimmed, routes).replace(EMAIL2, "[email]");
+  }
+  if (/^[a-z][a-z0-9.+-]*:\/\//iu.test(trimmed)) {
+    const stripped = trimmed.split(/[?#]/u, 1)[0] ?? "";
+    return scrubExceptionText(stripped, routes, 240);
+  }
+  return scrubExceptionText(trimmed, routes, 240);
+}
+function positiveInt(raw) {
+  const value = typeof raw === "number" ? raw : raw === undefined ? Number.NaN : Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+function parseStackFrames(stack, routes = [], maxFrames = 20) {
+  const frames = [];
+  for (const line of stack.split(`
+`)) {
+    if (frames.length >= maxFrames)
+      break;
+    let fn;
+    let file;
+    let lineRaw;
+    let colRaw;
+    const v8Parens = V8_PARENS.exec(line);
+    if (v8Parens) {
+      fn = v8Parens[1];
+      file = v8Parens[2];
+      lineRaw = v8Parens[3];
+      colRaw = v8Parens[4];
+    } else {
+      const v8Bare = V8_BARE.exec(line);
+      if (v8Bare) {
+        file = v8Bare[1];
+        lineRaw = v8Bare[2];
+        colRaw = v8Bare[3];
+      } else {
+        const gecko = GECKO_WEBKIT.exec(line);
+        if (gecko) {
+          fn = gecko[1];
+          file = gecko[2];
+          lineRaw = gecko[3];
+          colRaw = gecko[4];
+        }
+      }
+    }
+    if (file === undefined)
+      continue;
+    const filename = scrubFilename(file, routes);
+    const funcName = fn !== undefined && fn.trim() !== "" && fn.trim() !== "<anonymous>" ? scrubExceptionText(fn, routes, 120) : "?";
+    const lineno = positiveInt(lineRaw);
+    const colno = positiveInt(colRaw);
+    frames.push({
+      platform: "web:javascript",
+      ...filename === "" ? {} : { filename },
+      function: funcName,
+      ...lineno === undefined ? {} : { lineno },
+      ...colno === undefined ? {} : { colno },
+      in_app: isAppFilename(filename)
+    });
+  }
+  frames.reverse();
+  return frames;
+}
+function extractErrorParts(error) {
+  if (error instanceof Error) {
+    return {
+      ...error.name !== "" ? { type: error.name } : {},
+      ...error.message !== "" ? { message: error.message } : {},
+      ...typeof error.stack === "string" && error.stack !== "" ? { stack: error.stack } : {}
+    };
+  }
+  if (typeof error === "string")
+    return { message: error };
+  if (typeof error === "number" || typeof error === "boolean")
+    return { message: String(error) };
+  if (typeof error === "object" && error !== null) {
+    const record = error;
+    const type = typeof record.name === "string" && record.name !== "" ? record.name : undefined;
+    const message = typeof record.message === "string" && record.message !== "" ? record.message : undefined;
+    const stack = typeof record.stack === "string" && record.stack !== "" ? record.stack : undefined;
+    return {
+      ...type === undefined ? {} : { type },
+      ...message === undefined ? {} : { message },
+      ...stack === undefined ? {} : { stack }
+    };
+  }
+  return {};
+}
+function buildExceptionPayload(error, options) {
+  const routes = options.routes ?? [];
+  const extracted = extractErrorParts(error);
+  const rawType = extracted.type ?? options.fallbackType ?? "Error";
+  const type = scrubExceptionText(rawType, routes, 80) || "Error";
+  const rawValue = extracted.message ?? options.fallbackMessage ?? "Unknown error";
+  const value = scrubExceptionText(rawValue, routes, 500) || "Unknown error";
+  let frames = extracted.stack === undefined ? [] : parseStackFrames(extracted.stack, routes);
+  if (frames.length === 0 && options.filename !== undefined && options.filename !== "") {
+    const filename = scrubFilename(options.filename, routes);
+    const lineno = positiveInt(options.lineno);
+    const colno = positiveInt(options.colno);
+    if (filename !== "") {
+      frames = [{
+        platform: "web:javascript",
+        filename,
+        function: "?",
+        ...lineno === undefined ? {} : { lineno },
+        ...colno === undefined ? {} : { colno },
+        in_app: isAppFilename(filename)
+      }];
+    }
+  }
+  const entry = {
+    type,
+    value,
+    mechanism: options.mechanism,
+    ...frames.length > 0 ? { stacktrace: { type: "raw", frames } } : {}
+  };
+  const safeContext = {};
+  if (options.context !== undefined) {
+    for (const [key, item] of Object.entries(options.context)) {
+      if (key.startsWith("$") || item === undefined)
+        continue;
+      safeContext[key] = item;
+    }
+  }
+  const cleanedContext = {};
+  if (Object.keys(safeContext).length > 0) {
+    for (const [key, item] of Object.entries(cleanProps(safeContext, { routes }))) {
+      cleanedContext[key] = typeof item === "string" ? item.replace(RELATIVE_PATH, (path) => cleanUrl(path, routes)).replace(BEARER, "Bearer [redacted]") : item;
+    }
+  }
+  const cleanedUrl = options.currentUrl !== undefined && options.currentUrl !== "" ? cleanUrl(options.currentUrl, routes).replace(EMAIL2, "[email]") : undefined;
+  return {
+    ...cleanedContext,
+    ...cleanedUrl === undefined ? {} : { $current_url: cleanedUrl },
+    $exception_list: [entry],
+    $exception_level: "error"
+  };
+}
+function readAttr(target, name) {
+  const direct = target[name];
+  if (typeof direct === "string" && direct !== "")
+    return direct;
+  const getter = target.getAttribute;
+  if (typeof getter === "function") {
+    try {
+      const value = getter.call(target, name);
+      if (typeof value === "string" && value !== "")
+        return value;
+    } catch {
+      return;
+    }
+  }
+  return;
+}
+function firstPartyResourceError(target, pageHref, hosts, routes = []) {
+  if (typeof target !== "object" || target === null)
+    return;
+  const element = target;
+  const rawTag = element.tagName;
+  if (typeof rawTag !== "string")
+    return;
+  const tagName = rawTag.toUpperCase();
+  let tag;
+  let rawUrl;
+  if (tagName === "SCRIPT") {
+    tag = "script";
+    rawUrl = readAttr(element, "src");
+  } else if (tagName === "LINK") {
+    const rel = (readAttr(element, "rel") ?? "").toLowerCase().split(/\s+/u);
+    if (!rel.includes("stylesheet") && !rel.includes("modulepreload"))
+      return;
+    tag = "link";
+    rawUrl = readAttr(element, "href");
+  } else {
+    return;
+  }
+  if (rawUrl === undefined || rawUrl === "")
+    return;
+  let resolved;
+  let pageUrl;
+  try {
+    pageUrl = new URL(pageHref);
+    resolved = new URL(rawUrl, pageUrl);
+  } catch {
+    return;
+  }
+  if (resolved.protocol !== "http:" && resolved.protocol !== "https:")
+    return;
+  if (resolved.origin !== pageUrl.origin && !hosts.includes(resolved.hostname))
+    return;
+  return { tag, url: cleanUrl(resolved.href, routes).replace(EMAIL2, "[email]") };
+}
+var DEFAULT_ACTIVITY_KEY = "hraness-activity";
+var DEFAULT_ACTIVITY_MAX_AGE_MS = 24 * 3600000;
+function sanitizeActivityMeta(meta, routes) {
+  if (meta === undefined)
+    return;
+  const raw = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(meta)) {
+    if (count >= 12)
+      break;
+    if (key.startsWith("$") || key.length === 0 || key.length > 60)
+      continue;
+    if (typeof value === "string") {
+      raw[key] = value;
+      count += 1;
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      raw[key] = value;
+      count += 1;
+    } else if (typeof value === "boolean") {
+      raw[key] = value;
+      count += 1;
+    }
+  }
+  if (count === 0)
+    return;
+  const cleaned = cleanProps(raw, { routes });
+  const out = {};
+  for (const [key, value] of Object.entries(cleaned)) {
+    if (typeof value === "string") {
+      out[key] = value.replace(RELATIVE_PATH, (path) => cleanUrl(path, routes)).replace(BEARER, "Bearer [redacted]").slice(0, 120);
+    } else if (typeof value === "number" && Number.isFinite(value) || typeof value === "boolean") {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+function parseActivityRecord(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return;
+  const record = value;
+  const activity = typeof record.activity === "string" ? record.activity.trim() : "";
+  const at = record.at;
+  if (activity === "" || activity.length > 80)
+    return;
+  if (typeof at !== "number" || !Number.isSafeInteger(at) || at <= 0)
+    return;
+  let meta;
+  if (record.meta !== undefined) {
+    if (typeof record.meta !== "object" || record.meta === null || Array.isArray(record.meta))
+      return;
+    const out = {};
+    for (const [key, item] of Object.entries(record.meta)) {
+      if (Object.keys(out).length >= 12)
+        break;
+      if (key.length === 0 || key.length > 60)
+        continue;
+      if (typeof item === "string")
+        out[key] = item.slice(0, 120);
+      else if (typeof item === "number" && Number.isFinite(item))
+        out[key] = item;
+      else if (typeof item === "boolean")
+        out[key] = item;
+    }
+    if (Object.keys(out).length > 0)
+      meta = out;
+  }
+  return { activity, at, ...meta === undefined ? {} : { meta } };
+}
+var activeBindings = new WeakMap;
+function removeFromSession(storageKey) {
+  try {
+    if (typeof sessionStorage !== "undefined")
+      sessionStorage.removeItem(storageKey);
+  } catch {}
+}
+function detachLifecycleIfEmpty(win, doc, binding) {
+  if (binding.keys.size > 0)
+    return;
+  activeBindings.delete(win);
+  const w = win;
+  w.removeEventListener?.("pagehide", binding.onPageHide);
+  const d = doc;
+  d?.removeEventListener?.("visibilitychange", binding.onVisibilityChange);
+}
+function registerActivityLifecycle(storageKey) {
+  if (typeof window === "undefined")
+    return;
+  const winObj = window;
+  const docObj = typeof document === "undefined" ? undefined : document;
+  let binding = activeBindings.get(winObj);
+  if (binding === undefined) {
+    const clearAll = () => {
+      const current = activeBindings.get(winObj);
+      if (current === undefined)
+        return;
+      for (const key of [...current.keys])
+        removeFromSession(key);
+      current.keys.clear();
+      detachLifecycleIfEmpty(winObj, docObj, current);
+    };
+    binding = {
+      keys: new Set,
+      onPageHide: clearAll,
+      onVisibilityChange: () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden")
+          clearAll();
+      }
+    };
+    activeBindings.set(winObj, binding);
+    try {
+      window.addEventListener("pagehide", binding.onPageHide);
+      if (typeof document !== "undefined")
+        document.addEventListener("visibilitychange", binding.onVisibilityChange);
+    } catch {}
+  }
+  binding.keys.add(storageKey);
+}
+function unregisterActivityLifecycle(storageKey) {
+  if (typeof window === "undefined")
+    return;
+  const winObj = window;
+  const docObj = typeof document === "undefined" ? undefined : document;
+  const binding = activeBindings.get(winObj);
+  if (binding === undefined)
+    return;
+  binding.keys.delete(storageKey);
+  detachLifecycleIfEmpty(winObj, docObj, binding);
+}
+function markActivity(activity, options = {}) {
+  if (options.enabled === false)
+    return false;
+  if (typeof window === "undefined" || typeof sessionStorage === "undefined")
+    return false;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden")
+    return false;
+  const routes = options.routes ?? [];
+  const label = scrubExceptionText(activity, routes, 80);
+  if (label === "")
+    return false;
+  const now = options.now ?? Date.now();
+  if (!Number.isSafeInteger(now) || now <= 0)
+    return false;
+  const meta = sanitizeActivityMeta(options.meta, routes);
+  const record = { activity: label, at: now, ...meta === undefined ? {} : { meta } };
+  const storageKey = options.storageKey ?? DEFAULT_ACTIVITY_KEY;
+  try {
+    sessionStorage.setItem(storageKey, JSON.stringify(record));
+  } catch {
+    return false;
+  }
+  registerActivityLifecycle(storageKey);
+  return true;
+}
+function clearActivity(storageKey = DEFAULT_ACTIVITY_KEY) {
+  removeFromSession(storageKey);
+  unregisterActivityLifecycle(storageKey);
+}
+function consumeUncleanActivity(options = {}) {
+  if (options.enabled === false)
+    return;
+  if (typeof sessionStorage === "undefined")
+    return;
+  const storageKey = options.storageKey ?? DEFAULT_ACTIVITY_KEY;
+  let raw = null;
+  try {
+    raw = sessionStorage.getItem(storageKey);
+    sessionStorage.removeItem(storageKey);
+  } catch {
+    return;
+  }
+  unregisterActivityLifecycle(storageKey);
+  if (raw === null || raw === "")
+    return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const record = parseActivityRecord(parsed);
+  if (record === undefined)
+    return;
+  const now = options.now ?? Date.now();
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_ACTIVITY_MAX_AGE_MS;
+  const ageMs = now - record.at;
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0 || !Number.isFinite(ageMs) || ageMs < 0 || ageMs > maxAgeMs)
+    return;
+  return {
+    activity: record.activity,
+    at: record.at,
+    ageMs,
+    ...record.meta === undefined ? {} : { meta: record.meta }
+  };
+}
+var DEFAULT_PERF_CAPACITY = 300;
+var DEFAULT_LONG_FRAME_MS = 50;
+var DEFAULT_MAX_FRAME_MS = 1e4;
+var clampWhole = (value, fallback, min, max) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
+var round2 = (value) => Math.round(value * 100) / 100;
+function defaultClock() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+function createPerfTracker(options = {}) {
+  const capacity = clampWhole(options.capacity, DEFAULT_PERF_CAPACITY, 1, DEFAULT_PERF_CAPACITY);
+  const longFrameMs = typeof options.longFrameMs === "number" && Number.isFinite(options.longFrameMs) && options.longFrameMs > 0 ? options.longFrameMs : DEFAULT_LONG_FRAME_MS;
+  const maxFrameMs = typeof options.maxFrameMs === "number" && Number.isFinite(options.maxFrameMs) && options.maxFrameMs > 0 ? options.maxFrameMs : DEFAULT_MAX_FRAME_MS;
+  const minSamples = clampWhole(options.minSamples, 1, 1, capacity);
+  const clock = options.now ?? defaultClock;
+  const samples = new Float64Array(capacity);
+  let writeIndex = 0;
+  let count = 0;
+  let totalFrames = 0;
+  let lastTimestamp;
+  let disposed = false;
+  const pause = () => {
+    lastTimestamp = undefined;
+  };
+  const reset = () => {
+    writeIndex = 0;
+    count = 0;
+    totalFrames = 0;
+    lastTimestamp = undefined;
+  };
+  const autoPause = options.autoPauseOnHidden !== false && typeof document !== "undefined";
+  const boundDoc = autoPause ? document : undefined;
+  const onVisibilityChange = () => {
+    if (boundDoc !== undefined && boundDoc.visibilityState === "hidden")
+      pause();
+  };
+  if (boundDoc !== undefined) {
+    try {
+      boundDoc.addEventListener("visibilitychange", onVisibilityChange);
+    } catch {}
+  }
+  return {
+    frame(timestamp) {
+      if (disposed)
+        return;
+      const ts = timestamp ?? clock();
+      if (!Number.isFinite(ts))
+        return;
+      if (lastTimestamp === undefined) {
+        lastTimestamp = ts;
+        return;
+      }
+      const dt = ts - lastTimestamp;
+      lastTimestamp = ts;
+      if (!Number.isFinite(dt) || dt <= 0 || dt > maxFrameMs)
+        return;
+      samples[writeIndex] = dt;
+      writeIndex = (writeIndex + 1) % capacity;
+      if (count < capacity)
+        count += 1;
+      totalFrames += 1;
+    },
+    pause,
+    reset,
+    flush() {
+      if (disposed)
+        return;
+      if (count < minSamples) {
+        reset();
+        return;
+      }
+      const sorted = new Float64Array(count);
+      let sum = 0;
+      let longFrames = 0;
+      for (let index = 0;index < count; index += 1) {
+        const dt = samples[index] ?? 0;
+        sorted[index] = dt;
+        sum += dt;
+        if (dt > longFrameMs)
+          longFrames += 1;
+      }
+      sorted.sort();
+      const avg = sum / count;
+      const p50 = sorted[Math.max(0, Math.min(count - 1, Math.ceil(count * 0.5) - 1))] ?? 0;
+      const p95 = sorted[Math.max(0, Math.min(count - 1, Math.ceil(count * 0.95) - 1))] ?? 0;
+      const max = sorted[count - 1] ?? 0;
+      const rawFps = avg > 0 ? 1000 / avg : 0;
+      const snapshot = {
+        sample_count: count,
+        frame_count: totalFrames,
+        frame_ms_avg: round2(avg),
+        frame_ms_p50: round2(p50),
+        frame_ms_p95: round2(p95),
+        frame_ms_max: round2(max),
+        fps_avg: Number.isFinite(rawFps) ? round2(rawFps) : 0,
+        long_frames: longFrames
+      };
+      reset();
+      if (options.onFlush !== undefined) {
+        try {
+          options.onFlush(snapshot);
+        } catch {}
+      }
+      return snapshot;
+    },
+    dispose() {
+      if (disposed)
+        return;
+      disposed = true;
+      reset();
+      if (boundDoc !== undefined) {
+        const removable = boundDoc;
+        removable.removeEventListener?.("visibilitychange", onVisibilityChange);
+      }
+    }
+  };
+}
+
 // src/events.ts
 var SCHEMA = 2;
 var MARKETING_EVENTS = [
@@ -982,6 +1509,12 @@ function policyForGroup(group, gpc, choices) {
 var OFF = {
   track() {},
   trackNth() {},
+  captureError() {},
+  markActivity: () => false,
+  clearActivity() {},
+  consumeUncleanActivity: () => {
+    return;
+  },
   describe() {},
   expose() {},
   identify: () => false,
@@ -1033,7 +1566,7 @@ function createAnalytics(config) {
     return OFF;
   const trafficOnly = config.preset === "traffic";
   const prefix = config.storagePrefix ?? config.siteId;
-  const keys = { id: `${prefix}-id`, choice: `${prefix}-choice`, touch: `${prefix}-touch` };
+  const keys = { id: `${prefix}-id`, choice: `${prefix}-choice`, touch: `${prefix}-touch`, activity: `${prefix}-activity` };
   const words = config.words ?? ENGLISH;
   const linked = trafficOnly ? undefined : linkChoice(location.search);
   if (linked !== undefined) {
@@ -1094,6 +1627,7 @@ function createAnalytics(config) {
     try {
       sessionStorage.removeItem(keys.touch);
     } catch {}
+    clearActivity(keys.activity);
     adsOff();
   }
   function adsOff() {
@@ -1144,11 +1678,113 @@ function createAnalytics(config) {
   let base = {};
   let generation = 0;
   let errors = 0;
+  let earlyErrors = [];
+  let posthogExceptionsActive = false;
+  let errorListenersAttached = false;
+  let analyticsOptOut = linked?.analytics === "no" ? true : linked?.analytics === "yes" ? false : undefined;
+  const optedOut = () => analyticsOptOut === true || analyticsOptOut === undefined && storedChoices().analytics === "no";
   const tidy = afterFirstPageview(() => {
     const clean = withoutTracking(location.href);
     if (clean !== null)
       history.replaceState(history.state, "", clean);
   });
+  function sendException(payload) {
+    if (!client || !on || trafficOnly || optedOut())
+      return;
+    client.capture("$exception", payload, { send_instantly: true });
+  }
+  function recordException(payload) {
+    if (!on || trafficOnly || optedOut())
+      return;
+    if (client !== undefined)
+      sendException(payload);
+    else if (earlyErrors.length < EARLY_ERROR_LIMIT)
+      earlyErrors.push(payload);
+  }
+  function onWindowError(event) {
+    if (!on || trafficOnly || optedOut())
+      return;
+    const resource = firstPartyResourceError(event.target, location.href, config.hosts, routes);
+    if (resource !== undefined) {
+      recordException(buildExceptionPayload({ name: "ResourceLoadError", message: `Failed to load ${resource.tag} ${resource.url}` }, {
+        mechanism: { handled: false, type: "onresourceerror", source: client ? "runtime" : "early_boot", synthetic: true },
+        fallbackType: "ResourceLoadError",
+        filename: resource.url,
+        routes,
+        currentUrl: location.href
+      }));
+      return;
+    }
+    if (posthogExceptionsActive)
+      return;
+    const target = event.target;
+    if (target !== null && target !== undefined && target !== window)
+      return;
+    const errEvent = event;
+    const rawError = errEvent.error;
+    const rawMessage = typeof errEvent.message === "string" && errEvent.message !== "" ? errEvent.message : undefined;
+    const rawFilename = typeof errEvent.filename === "string" && errEvent.filename !== "" ? errEvent.filename : undefined;
+    if (rawMessage === "Script error." && (rawError === undefined || rawError === null) && rawFilename === undefined)
+      return;
+    const lineno = typeof errEvent.lineno === "number" ? errEvent.lineno : undefined;
+    const colno = typeof errEvent.colno === "number" ? errEvent.colno : undefined;
+    recordException(buildExceptionPayload(rawError ?? rawMessage ?? "Uncaught error", {
+      mechanism: { handled: false, type: "onerror", source: "early_boot" },
+      ...rawMessage === undefined ? {} : { fallbackMessage: rawMessage },
+      ...rawFilename === undefined ? {} : { filename: rawFilename },
+      ...lineno === undefined ? {} : { lineno },
+      ...colno === undefined ? {} : { colno },
+      routes,
+      currentUrl: location.href
+    }));
+  }
+  function onUnhandledRejection(event) {
+    if (!on || trafficOnly || optedOut() || posthogExceptionsActive)
+      return;
+    const reason = event.reason;
+    recordException(buildExceptionPayload(reason, {
+      mechanism: { handled: false, type: "onunhandledrejection", source: "early_boot" },
+      fallbackType: "UnhandledRejection",
+      fallbackMessage: "Unhandled promise rejection",
+      routes,
+      currentUrl: location.href
+    }));
+  }
+  function onVitePreloadError(event) {
+    if (!on || trafficOnly || optedOut())
+      return;
+    const raw = event.payload ?? event.detail;
+    recordException(buildExceptionPayload(raw, {
+      mechanism: { handled: false, type: "vite:preloadError", source: client ? "runtime" : "early_boot" },
+      fallbackType: "ChunkLoadError",
+      fallbackMessage: "Failed to preload dynamic module",
+      routes,
+      currentUrl: location.href
+    }));
+  }
+  function attachEarlyErrorListeners() {
+    if (trafficOnly || errorListenersAttached)
+      return;
+    errorListenersAttached = true;
+    window.addEventListener("error", onWindowError, true);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    window.addEventListener("vite:preloadError", onVitePreloadError);
+  }
+  function handoffRuntimeErrorListeners() {
+    posthogExceptionsActive = true;
+    const removable = window;
+    removable.removeEventListener?.("unhandledrejection", onUnhandledRejection);
+  }
+  function detachAllErrorListeners() {
+    posthogExceptionsActive = true;
+    if (!errorListenersAttached)
+      return;
+    errorListenersAttached = false;
+    const removable = window;
+    removable.removeEventListener?.("error", onWindowError, true);
+    removable.removeEventListener?.("unhandledrejection", onUnhandledRejection);
+    removable.removeEventListener?.("vite:preloadError", onVitePreloadError);
+  }
   function persist() {
     const now = Date.now();
     let stored;
@@ -1195,7 +1831,7 @@ function createAnalytics(config) {
           return null;
         if (policy?.analytics === "persistent")
           touchSession(event.properties?.$session_id);
-        if (event.event === "$exception" && ++errors > 5)
+        if (event.event === "$exception" && (optedOut() || ++errors > 5))
           return null;
         if (event.event !== undefined && ["$autocapture", "$rageclick", "$dead_click"].includes(event.event) && fromPrivateElement(event.properties))
           return null;
@@ -1210,6 +1846,8 @@ function createAnalytics(config) {
         return cleaned;
       }
     };
+    if (!trafficOnly)
+      handoffRuntimeErrorListeners();
     if (name === undefined) {
       root.init(config.token, options);
       return root;
@@ -1253,6 +1891,13 @@ function createAnalytics(config) {
     client = ph;
     if (identified !== undefined)
       ph.identify(identified);
+    if (optedOut())
+      earlyErrors = [];
+    else {
+      for (const payload of earlyErrors)
+        sendException(payload);
+      earlyErrors = [];
+    }
     for (const [event, props] of queue)
       send(event, props);
     queue = [];
@@ -1389,6 +2034,36 @@ function createAnalytics(config) {
       if (MILESTONES.includes(nth))
         api.track(event, { ...props ?? {}, nth });
     },
+    captureError(error, context) {
+      if (!on || trafficOnly || optedOut())
+        return;
+      recordException(buildExceptionPayload(error, {
+        mechanism: { handled: true, type: "captureError", source: client ? "runtime" : "early_boot" },
+        ...context === undefined ? {} : { context },
+        routes,
+        currentUrl: location.href
+      }));
+    },
+    markActivity(activity, meta) {
+      if (!on || trafficOnly || policy?.analytics !== "persistent")
+        return false;
+      return markActivity(activity, {
+        storageKey: keys.activity,
+        ...meta === undefined ? {} : { meta },
+        routes,
+        enabled: true
+      });
+    },
+    clearActivity() {
+      if (trafficOnly)
+        return;
+      clearActivity(keys.activity);
+    },
+    consumeUncleanActivity() {
+      if (!on || trafficOnly || optedOut())
+        return;
+      return consumeUncleanActivity({ storageKey: keys.activity, enabled: true });
+    },
     describe(props) {
       facts = { ...facts, ...props };
     },
@@ -1426,6 +2101,8 @@ function createAnalytics(config) {
     choose(scope, choice) {
       if (trafficOnly)
         return;
+      if (scope === "all")
+        analyticsOptOut = choice === "no";
       const before = storedChoices();
       const next = scope === "all" ? { analytics: choice, ads: choice } : { ...before, ads: choice };
       store({ ...next, at: Date.now() });
@@ -1434,9 +2111,10 @@ function createAnalytics(config) {
       policy = currentPolicy();
       if (choice === "no") {
         client?.stopSessionRecording();
-        if (scope === "all")
+        if (scope === "all") {
+          earlyErrors = [];
           forget();
-        else
+        } else
           adsOff();
       } else {
         if (was !== undefined && was.analytics !== "persistent" && policy.analytics === "persistent")
@@ -1469,7 +2147,10 @@ function createAnalytics(config) {
   const stop = () => {
     on = false;
     queue = [];
+    earlyErrors = [];
+    detachAllErrorListeners();
   };
+  attachEarlyErrorListeners();
   const begin = () => void load().catch(stop);
   const idle = () => {
     if ("requestIdleCallback" in window)
@@ -1499,12 +2180,16 @@ export {
   parseChoices,
   onPrivatePath,
   mergeChoices,
+  markActivity,
   linkChoice,
   fromPrivateElement,
   formatChoices,
   firstTouchProps,
   experimentScript,
+  createPerfTracker,
   createAnalytics,
+  consumeUncleanActivity,
+  clearActivity,
   cleanUrl,
   cleanProps,
   channelOf,
@@ -1517,8 +2202,13 @@ export {
   accountId,
   ID_MAX_AGE_SECONDS,
   ENGLISH,
+  EARLY_ERROR_LIMIT,
   DEFAULT_PRIVATE_SELECTOR,
+  DEFAULT_PERF_CAPACITY,
+  DEFAULT_MAX_FRAME_MS,
+  DEFAULT_LONG_FRAME_MS,
+  DEFAULT_ACTIVITY_KEY,
   ARRIVAL_SCRIPT
 };
 
-//# debugId=FB3F417995396E7C64756E2164756E21
+//# debugId=CF26A2A0EB6E274064756E2164756E21

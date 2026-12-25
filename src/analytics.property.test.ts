@@ -3,6 +3,7 @@ import * as fc from "fast-check";
 
 import { campaignLabel, channelOf, cleanProps, cleanUrl, parseFirstTouch, refLabel, withoutTracking } from "./attribution.js";
 import { parseChoices, formatChoices, mergeChoices } from "./browser-config.js";
+import { buildExceptionPayload, createPerfTracker, parseActivityRecord } from "./browser-observability.js";
 import { regionPolicy, type Choice } from "./policy.js";
 import { parseWireEvent } from "./server.js";
 
@@ -179,6 +180,48 @@ test("property: URL-keyed bags keep no fragment or unlisted parameter in any key
         expect(key).toBe(cleanUrl(key));
       }
       expect(Object.values(cleaned).flat()).toHaveLength(hrefs.length);
+    }),
+  );
+});
+
+test("property: exception payloads and activity parsers never throw and never leak emails or fragments", () => {
+  const email = fc.tuple(fc.stringMatching(/^[a-z0-9]{1,8}$/u), fc.stringMatching(/^[a-z]{2,8}$/u)).map(([u, h]) => `${u}@${h}.com`);
+  fc.assert(
+    fc.property(fc.anything(), email, fc.webUrl({ withQueryParameters: true, withFragments: true }), (raw, mail, href) => {
+      expect(() => parseActivityRecord(raw)).not.toThrow();
+      const err = new Error(`boom ${mail} ${href}`);
+      const payload = buildExceptionPayload(err, {
+        mechanism: { handled: true, type: "captureError", source: "early_boot" },
+        currentUrl: href,
+        context: { note: `see ${mail}`, link: href },
+      });
+      const text = JSON.stringify(payload);
+      expect(text).not.toContain(mail);
+      expect(payload.$current_url).not.toContain("#");
+    }),
+  );
+});
+
+test("property: perf tracker ring buffer stays bounded and maintains monotonic percentiles", () => {
+  fc.assert(
+    fc.property(fc.array(fc.double({ min: 1, max: 200, noNaN: true }), { minLength: 1, maxLength: 400 }), (deltas) => {
+      const tracker = createPerfTracker({ autoPauseOnHidden: false, capacity: 300, longFrameMs: 50 });
+      let ts = 1000;
+      tracker.frame(ts);
+      for (const dt of deltas) {
+        ts += dt;
+        tracker.frame(ts);
+      }
+      const snap = tracker.flush();
+      expect(snap).toBeDefined();
+      if (snap === undefined) return;
+      expect(snap.sample_count).toBe(Math.min(deltas.length, 300));
+      expect(snap.frame_count).toBe(deltas.length);
+      expect(snap.frame_ms_p50).toBeLessThanOrEqual(snap.frame_ms_p95);
+      expect(snap.frame_ms_p95).toBeLessThanOrEqual(snap.frame_ms_max);
+      expect(snap.long_frames).toBeLessThanOrEqual(snap.sample_count);
+      expect(snap.fps_avg).toBeGreaterThan(0);
+      tracker.dispose();
     }),
   );
 });
