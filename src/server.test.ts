@@ -85,6 +85,56 @@ describe("capture", () => {
     expect(calls[0]?.url).toBe("https://us.i.posthog.com/i/v0/e/");
   });
 
+  test("surfaces non-OK HTTP responses, network errors and input errors to onError without leaking secrets or rejecting", async () => {
+    const errors: unknown[] = [];
+    const onError = (error: unknown) => { errors.push(error); };
+
+    // 1. 2xx response does not invoke onError.
+    const { fetcher: okFetch } = recorder();
+    await capture({ ...config, fetch: okFetch, onError }, { event: "download served", distinctId: "d" });
+    expect(errors).toEqual([]);
+
+    // 2. Non-OK HTTP status reports status and event name, and cancels response body.
+    let cancelled = false;
+    const httpErrorFetch = (() => Promise.resolve(new Response(new ReadableStream({
+      cancel() { cancelled = true; },
+    }), { status: 401 }))) as unknown as typeof fetch;
+    await capture({ ...config, fetch: httpErrorFetch, onError }, { event: "checkout completed", distinctId: "acct_secret" });
+    expect(cancelled).toBe(true);
+    expect(errors.at(-1)).toEqual({
+      kind: "http",
+      event: "checkout completed",
+      status: 401,
+      message: "PostHog capture failed with HTTP 401",
+    });
+
+    // 3. Network failure sanitizes token, emails, bearer headers and query secrets.
+    const netFail = (() => Promise.reject(
+      new Error("connect failed for alice@example.com with public-token Bearer secret_abc at https://us.i.posthog.com/i/v0/e/?secret=1#frag"),
+    )) as unknown as typeof fetch;
+    await capture({ ...config, fetch: netFail, onError }, { event: "subscription started", distinctId: "d" });
+    const netErr = errors.at(-1) as { kind: string; event?: string; message: string };
+    expect(netErr.kind).toBe("network");
+    expect(netErr.event).toBe("subscription started");
+    expect(netErr.message).not.toContain("public-token");
+    expect(netErr.message).not.toContain("alice@example.com");
+    expect(netErr.message).not.toContain("secret_abc");
+    expect(netErr.message).not.toContain("secret=1");
+    expect(netErr.message).not.toContain("#frag");
+    expect(netErr.message).toContain("[redacted]");
+    expect(netErr.message).toContain("[email]");
+
+    // 4. Input builder and serialization failures report kind="input" cleanly.
+    await capture({ ...config, fetch: okFetch, onError }, () => Promise.reject(new Error("resolver failed for public-token")));
+    expect(errors.at(-1)).toEqual({ kind: "input", message: "resolver failed for [redacted]" });
+    await capture({ ...config, fetch: okFetch, onError }, { event: "bad payload", distinctId: "d", props: { big: 1n as unknown as number } });
+    expect(errors.at(-1)).toMatchObject({ kind: "input", event: "bad payload" });
+
+    // 5. A throwing onError callback never causes capture() to reject.
+    const throwingOnError = () => { throw new Error("logger crashed"); };
+    await capture({ ...config, fetch: httpErrorFetch, onError: throwingOnError }, { event: "x", distinctId: "d" });
+  });
+
   test("the account's distinct ID is an HMAC, stable, and needs a real secret", async () => {
     const secret = "0123456789abcdef0123";
     const id = await accountDistinctId(secret, "account-1");

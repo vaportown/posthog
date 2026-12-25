@@ -39,11 +39,44 @@ import {
   type DatedChoices,
   type ConsentWords,
 } from "./browser-config.js";
+import {
+  buildExceptionPayload,
+  clearActivity,
+  consumeUncleanActivity,
+  EARLY_ERROR_LIMIT,
+  firstPartyResourceError,
+  markActivity,
+  type ExceptionPayload,
+  type UncleanActivity,
+} from "./browser-observability.js";
 import { MILESTONES, SCHEMA, type EventName, type Props, type PropsOf } from "./events.js";
 import { heldExperiments, parseAssignment, type Assignment } from "./experiment.js";
 import { parseRegionResponse, regionPolicy, type RegionPolicy } from "./policy.js";
 
 export * from "./browser-config.js";
+export {
+  clearActivity,
+  consumeUncleanActivity,
+  createPerfTracker,
+  DEFAULT_ACTIVITY_KEY,
+  DEFAULT_LONG_FRAME_MS,
+  DEFAULT_MAX_FRAME_MS,
+  DEFAULT_PERF_CAPACITY,
+  EARLY_ERROR_LIMIT,
+  markActivity,
+  type ActivityMetaValue,
+  type ActivityOptions,
+  type ActivityRecord,
+  type ConsumeActivityOptions,
+  type ExceptionEntry,
+  type ExceptionFrame,
+  type ExceptionMechanism,
+  type ExceptionPayload,
+  type PerfSnapshot,
+  type PerfTracker,
+  type PerfTrackerOptions,
+  type UncleanActivity,
+} from "./browser-observability.js";
 export {
   assign,
   experimentScript,
@@ -87,6 +120,23 @@ export type Analytics<Extra extends string = never> = Readonly<{
   track<E extends EventName<Extra>>(event: E, props?: PropsOf<E>): void;
   /** Reports the 1st, 3rd, 10th, 30th and 100th of something on this page, with `nth`. */
   trackNth<E extends EventName<Extra>>(event: E, props?: PropsOf<E>): void;
+  /**
+   * Reports a handled error (ErrorBoundary, `hydrateRoot`, worker handler) through the scrubbed `$exception`
+   * pipeline, both before and after PostHog loads. No-op when analytics is off, opted out, or in `traffic` mode.
+   */
+  captureError(error: unknown, context?: Props): void;
+  /**
+   * Marks an active foreground operation in `sessionStorage` so a tab OOM or renderer crash can be detected on the
+   * next load. Auto-clears on `pagehide` and `visibilitychange: hidden`. Only active in persistent mode.
+   */
+  markActivity(activity: string, meta?: Props): boolean;
+  /** Clears any active foreground operation breadcrumb for this site. */
+  clearActivity(): void;
+  /**
+   * Reads and removes a breadcrumb left behind by an unclean foreground exit in this tab. Returns `undefined` when
+   * none exists or when analytics is opted out or in `traffic` mode.
+   */
+  consumeUncleanActivity(): UncleanActivity | undefined;
   /** Facts that ride on every later event on this page (`plan`, say). */
   describe(props: Props): void;
   /**
@@ -120,6 +170,10 @@ export type Analytics<Extra extends string = never> = Readonly<{
 const OFF: Analytics<string> = {
   track() {},
   trackNth() {},
+  captureError() {},
+  markActivity: () => false,
+  clearActivity() {},
+  consumeUncleanActivity: () => undefined,
   describe() {},
   expose() {},
   identify: () => false,
@@ -170,7 +224,7 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
   if (typeof window === "undefined" || typeof document === "undefined") return OFF;
   const trafficOnly = config.preset === "traffic";
   const prefix = config.storagePrefix ?? config.siteId;
-  const keys = { id: `${prefix}-id`, choice: `${prefix}-choice`, touch: `${prefix}-touch` };
+  const keys = { id: `${prefix}-id`, choice: `${prefix}-choice`, touch: `${prefix}-touch`, activity: `${prefix}-activity` };
   const words: ConsentWords = config.words ?? ENGLISH;
 
   // The privacy page's links work even where nothing else runs, so a no given early still holds.
@@ -245,6 +299,7 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
     } catch {
       // Blocked.
     }
+    clearActivity(keys.activity);
     adsOff();
   }
   /** Ads stop: Meta's own cookies go too, then the page's `onAdsOff`. */
@@ -301,10 +356,112 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
   let base: Record<string, unknown> = {};
   let generation = 0;
   let errors = 0;
+  let earlyErrors: ExceptionPayload[] = [];
+  let posthogExceptionsActive = false;
+  let errorListenersAttached = false;
+  let analyticsOptOut: boolean | undefined = linked?.analytics === "no" ? true : linked?.analytics === "yes" ? false : undefined;
+  const optedOut = () => analyticsOptOut === true || (analyticsOptOut === undefined && storedChoices().analytics === "no");
   const tidy = afterFirstPageview(() => {
     const clean = withoutTracking(location.href);
     if (clean !== null) history.replaceState(history.state, "", clean);
   });
+
+  function sendException(payload: ExceptionPayload) {
+    if (!client || !on || trafficOnly || optedOut()) return;
+    void client.capture("$exception", payload, { send_instantly: true });
+  }
+
+  function recordException(payload: ExceptionPayload) {
+    if (!on || trafficOnly || optedOut()) return;
+    if (client !== undefined) sendException(payload);
+    else if (earlyErrors.length < EARLY_ERROR_LIMIT) earlyErrors.push(payload);
+  }
+
+  function onWindowError(event: Event) {
+    if (!on || trafficOnly || optedOut()) return;
+    const resource = firstPartyResourceError(event.target, location.href, config.hosts, routes);
+    if (resource !== undefined) {
+      recordException(buildExceptionPayload(
+        { name: "ResourceLoadError", message: `Failed to load ${resource.tag} ${resource.url}` },
+        {
+          mechanism: { handled: false, type: "onresourceerror", source: client ? "runtime" : "early_boot", synthetic: true },
+          fallbackType: "ResourceLoadError",
+          filename: resource.url,
+          routes,
+          currentUrl: location.href,
+        },
+      ));
+      return;
+    }
+    if (posthogExceptionsActive) return;
+    const target: unknown = event.target;
+    if (target !== null && target !== undefined && target !== (window as unknown)) return;
+    const errEvent = event as unknown as { error?: unknown; message?: unknown; filename?: unknown; lineno?: unknown; colno?: unknown };
+    const rawError = errEvent.error;
+    const rawMessage = typeof errEvent.message === "string" && errEvent.message !== "" ? errEvent.message : undefined;
+    const rawFilename = typeof errEvent.filename === "string" && errEvent.filename !== "" ? errEvent.filename : undefined;
+    if (rawMessage === "Script error." && (rawError === undefined || rawError === null) && rawFilename === undefined) return;
+    const lineno = typeof errEvent.lineno === "number" ? errEvent.lineno : undefined;
+    const colno = typeof errEvent.colno === "number" ? errEvent.colno : undefined;
+    recordException(buildExceptionPayload(rawError ?? rawMessage ?? "Uncaught error", {
+      mechanism: { handled: false, type: "onerror", source: "early_boot" },
+      ...(rawMessage === undefined ? {} : { fallbackMessage: rawMessage }),
+      ...(rawFilename === undefined ? {} : { filename: rawFilename }),
+      ...(lineno === undefined ? {} : { lineno }),
+      ...(colno === undefined ? {} : { colno }),
+      routes,
+      currentUrl: location.href,
+    }));
+  }
+
+  function onUnhandledRejection(event: Event) {
+    if (!on || trafficOnly || optedOut() || posthogExceptionsActive) return;
+    const reason = (event as unknown as { reason?: unknown }).reason;
+    recordException(buildExceptionPayload(reason, {
+      mechanism: { handled: false, type: "onunhandledrejection", source: "early_boot" },
+      fallbackType: "UnhandledRejection",
+      fallbackMessage: "Unhandled promise rejection",
+      routes,
+      currentUrl: location.href,
+    }));
+  }
+
+  function onVitePreloadError(event: Event) {
+    if (!on || trafficOnly || optedOut()) return;
+    const raw = (event as unknown as { payload?: unknown; detail?: unknown }).payload
+      ?? (event as unknown as { detail?: unknown }).detail;
+    recordException(buildExceptionPayload(raw, {
+      mechanism: { handled: false, type: "vite:preloadError", source: client ? "runtime" : "early_boot" },
+      fallbackType: "ChunkLoadError",
+      fallbackMessage: "Failed to preload dynamic module",
+      routes,
+      currentUrl: location.href,
+    }));
+  }
+
+  function attachEarlyErrorListeners() {
+    if (trafficOnly || errorListenersAttached) return;
+    errorListenersAttached = true;
+    window.addEventListener("error", onWindowError, true);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    window.addEventListener("vite:preloadError", onVitePreloadError);
+  }
+
+  function handoffRuntimeErrorListeners() {
+    posthogExceptionsActive = true;
+    const removable = window as unknown as { removeEventListener?: (type: string, listener: (event: Event) => void, options?: boolean) => void };
+    removable.removeEventListener?.("unhandledrejection", onUnhandledRejection);
+  }
+
+  function detachAllErrorListeners() {
+    posthogExceptionsActive = true;
+    if (!errorListenersAttached) return;
+    errorListenersAttached = false;
+    const removable = window as unknown as { removeEventListener?: (type: string, listener: (event: Event) => void, options?: boolean) => void };
+    removable.removeEventListener?.("error", onWindowError, true);
+    removable.removeEventListener?.("unhandledrejection", onUnhandledRejection);
+    removable.removeEventListener?.("vite:preloadError", onVitePreloadError);
+  }
 
   /** Starts the first-party identity: the visit ID cookie and the first-touch record. Persistent mode only. */
   function persist(): ReturnType<typeof sessionFor> {
@@ -353,7 +510,7 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
         if (event === null || !on || mine !== generation) return null;
         if (trafficOnly && event.event !== "$pageview") return null;
         if (policy?.analytics === "persistent") touchSession(event.properties?.$session_id);
-        if (event.event === "$exception" && ++errors > 5) return null;
+        if (event.event === "$exception" && (optedOut() || ++errors > 5)) return null;
         if (event.event !== undefined && ["$autocapture", "$rageclick", "$dead_click"].includes(event.event) && fromPrivateElement(event.properties)) return null;
         const kept = isPrivate(location.pathname) ? onPrivatePath(event) : event;
         if (kept === null) return null;
@@ -366,6 +523,7 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
         return cleaned;
       },
     };
+    if (!trafficOnly) handoffRuntimeErrorListeners();
     if (name === undefined) {
       root.init(config.token, options);
       return root;
@@ -406,6 +564,11 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
     if (ph === undefined) return;
     client = ph;
     if (identified !== undefined) ph.identify(identified);
+    if (optedOut()) earlyErrors = [];
+    else {
+      for (const payload of earlyErrors) sendException(payload);
+      earlyErrors = [];
+    }
     for (const [event, props] of queue) send(event, props);
     queue = [];
     if (!trafficOnly) watchNavigation();
@@ -527,6 +690,32 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
       counts.set(key, nth);
       if (MILESTONES.includes(nth)) api.track(event, { ...(props ?? {}), nth } as unknown as PropsOf<typeof event>);
     },
+    captureError(error, context) {
+      if (!on || trafficOnly || optedOut()) return;
+      recordException(buildExceptionPayload(error, {
+        mechanism: { handled: true, type: "captureError", source: client ? "runtime" : "early_boot" },
+        ...(context === undefined ? {} : { context }),
+        routes,
+        currentUrl: location.href,
+      }));
+    },
+    markActivity(activity, meta) {
+      if (!on || trafficOnly || policy?.analytics !== "persistent") return false;
+      return markActivity(activity, {
+        storageKey: keys.activity,
+        ...(meta === undefined ? {} : { meta }),
+        routes,
+        enabled: true,
+      });
+    },
+    clearActivity() {
+      if (trafficOnly) return;
+      clearActivity(keys.activity);
+    },
+    consumeUncleanActivity() {
+      if (!on || trafficOnly || optedOut()) return undefined;
+      return consumeUncleanActivity({ storageKey: keys.activity, enabled: true });
+    },
     describe(props) {
       facts = { ...facts, ...props };
     },
@@ -558,6 +747,7 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
     },
     choose(scope, choice) {
       if (trafficOnly) return;
+      if (scope === "all") analyticsOptOut = choice === "no";
       const before = storedChoices();
       const next = scope === "all" ? { analytics: choice, ads: choice } : { ...before, ads: choice };
       store({ ...next, at: Date.now() });
@@ -566,8 +756,10 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
       policy = currentPolicy();
       if (choice === "no") {
         client?.stopSessionRecording();
-        if (scope === "all") forget();
-        else adsOff();
+        if (scope === "all") {
+          earlyErrors = [];
+          forget();
+        } else adsOff();
       } else {
         if (was !== undefined && was.analytics !== "persistent" && policy.analytics === "persistent") void upgrade().catch(() => undefined);
         startAds();
@@ -595,7 +787,10 @@ export function createAnalytics<Extra extends string = never>(config: BrowserCon
   const stop = () => {
     on = false;
     queue = [];
+    earlyErrors = [];
+    detachAllErrorListeners();
   };
+  attachEarlyErrorListeners();
   const begin = () => void load().catch(stop);
   const idle = () => {
     if ("requestIdleCallback" in window) requestIdleCallback(begin, { timeout: 4000 });

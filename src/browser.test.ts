@@ -25,6 +25,10 @@ function fakePostHog(name?: string): Record<string, unknown> {
         return made;
       }
       fake.options = options;
+      fake.sent.length = 0;
+      fake.identified.length = 0;
+      fake.config.length = 0;
+      fake.recording = true;
       instances.push(fake);
       return api;
     },
@@ -87,6 +91,8 @@ type PageOptions = {
   regionUrl?: string | false;
   gpc?: boolean;
   body?: boolean;
+  readyState?: "loading" | "interactive" | "complete";
+  visibilityState?: "visible" | "hidden";
   cookies?: string[];
   referrer?: string;
   local?: Record<string, string>;
@@ -118,10 +124,14 @@ function page(options: PageOptions) {
   }
   const fetched: string[] = [];
   const domLoaded: (() => void)[] = [];
+  const docListeners = new Map<string, ((event?: unknown) => void)[]>();
+  let visibilityState: "visible" | "hidden" = options.visibilityState ?? "visible";
   const body = new Element();
   const doc = {
-    readyState: "complete",
+    readyState: options.readyState ?? "complete",
     referrer: options.referrer ?? "",
+    get visibilityState() { return visibilityState; },
+    set visibilityState(next: "visible" | "hidden") { visibilityState = next; },
     body: options.body === false ? null : body,
     get cookie() {
       return [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
@@ -136,8 +146,12 @@ function page(options: PageOptions) {
     },
     createElement: () => new Element(),
     querySelector: (selector: string) => find(body, selector.replace(/^\./u, "")) ?? null,
-    addEventListener(type: string, listener: () => void) {
-      if (type === "DOMContentLoaded") domLoaded.push(listener);
+    addEventListener(type: string, listener: (event?: unknown) => void) {
+      if (type === "DOMContentLoaded") domLoaded.push(() => { listener(); });
+      docListeners.set(type, [...(docListeners.get(type) ?? []), listener]);
+    },
+    removeEventListener(type: string, listener: (event?: unknown) => void) {
+      docListeners.set(type, (docListeners.get(type) ?? []).filter((item) => item !== listener));
     },
   };
   const store = (initial: Record<string, string> = {}) => {
@@ -156,11 +170,30 @@ function page(options: PageOptions) {
     pushState(_state: unknown, _title: string, next: string) { url = new URL(next, url); },
     replaceState(_state: unknown, _title: string, next: string) { url = new URL(next, url); },
   };
-  const listeners = new Map<string, (() => void)[]>();
+  const listeners = new Map<string, { fn: (event?: unknown) => void; capture: boolean; once: boolean }[]>();
   const win = {
     __hranessRegion: options.region,
-    addEventListener(type: string, listener: () => void) { listeners.set(type, [...(listeners.get(type) ?? []), listener]); },
+    addEventListener(type: string, listener: (event?: unknown) => void, opts?: boolean | { capture?: boolean; once?: boolean }) {
+      const capture = typeof opts === "boolean" ? opts : opts?.capture === true;
+      const once = typeof opts === "object" && opts.once === true;
+      listeners.set(type, [...(listeners.get(type) ?? []), { fn: listener, capture, once }]);
+    },
+    removeEventListener(type: string, listener: (event?: unknown) => void, opts?: boolean | { capture?: boolean }) {
+      const capture = typeof opts === "boolean" ? opts : opts?.capture === true;
+      listeners.set(type, (listeners.get(type) ?? []).filter((entry) => entry.fn !== listener || entry.capture !== capture));
+    },
     requestIdleCallback: (callback: () => void) => setTimeout(callback, 0),
+  };
+  const dispatchWindow = (type: string, event: unknown = { target: win }) => {
+    const registered = [...(listeners.get(type) ?? [])];
+    for (const entry of registered) {
+      if (entry.once) listeners.set(type, (listeners.get(type) ?? []).filter((item) => item !== entry));
+      entry.fn(event);
+    }
+  };
+  const setVisibility = (next: "visible" | "hidden") => {
+    visibilityState = next;
+    for (const listener of [...(docListeners.get("visibilitychange") ?? [])]) listener({ type: "visibilitychange" });
   };
   setGlobal("window", win);
   setGlobal("requestIdleCallback", win.requestIdleCallback);
@@ -179,7 +212,7 @@ function page(options: PageOptions) {
   const realFormat = Intl.DateTimeFormat;
   setGlobal("Intl", { ...Intl, DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: options.zone }) }) });
   void realFormat;
-  return { jar, cleared, fetched, body, domLoaded, location, history, local: local.map, session: session.map };
+  return { jar, cleared, fetched, body, domLoaded, location, history, local: local.map, session: session.map, win, dispatchWindow, setVisibility };
 }
 
 const settle = async () => {
@@ -696,6 +729,221 @@ describe("the browser client", () => {
     expect(second.name).toBe("persistent");
     expect(second.sent.filter((event) => event?.event === "$feature_flag_called").at(-1)?.properties).toMatchObject({ $feature_flag: "header-cta", $feature_flag_response: made.variant });
     expect(tab.jar.get("example-id")).toBe((globalThis as { __hranessExperiments?: { id?: string } }).__hranessExperiments?.id);
+  });
+
+  test("buffers early boot errors, rejections, first-party resource errors and vite:preloadError before window.load, then flushes scrubbed $exception events", async () => {
+    const tab = page({
+      href: "https://example.com/library/secret-doc?token=abc#frag",
+      zone: "America/New_York",
+      regionUrl: false,
+      readyState: "loading",
+    });
+    const analytics = createAnalytics({ ...base, preset: "app", regionUrl: false, privatePaths: ["/library/*"] });
+
+    // Nothing has booted yet because window.load has not fired.
+    expect(instances).toHaveLength(0);
+
+    // 1. Runtime JS error before window.load.
+    const runtimeErr = new TypeError("hydrate failed for bob@example.com at https://example.com/library/secret-doc?token=abc");
+    runtimeErr.stack = "TypeError: hydrate failed\n    at hydrate (https://example.com/library/secret-doc/chunk.js?sig=1#h:14:9)";
+    tab.dispatchWindow("error", { target: tab.win, error: runtimeErr, message: runtimeErr.message });
+
+    // 2. Capture-phase first-party <script> load error.
+    tab.dispatchWindow("error", { target: { tagName: "SCRIPT", src: "/assets/app.js?token=secret#h" } });
+
+    // 3. Capture-phase first-party <link rel="stylesheet"> load error (and ignored third-party script + img).
+    tab.dispatchWindow("error", { target: { tagName: "SCRIPT", src: "https://third-party.invalid/ad.js" } });
+    tab.dispatchWindow("error", { target: { tagName: "IMG", src: "/logo.png" } });
+    tab.dispatchWindow("error", { target: { tagName: "LINK", rel: "stylesheet", href: "/styles/main.css?secret=1" } });
+
+    // 4. Unhandled promise rejection (plus opaque cross-origin "Script error." with error: null ignored).
+    tab.dispatchWindow("error", { target: tab.win, message: "Script error.", error: null, filename: "" });
+    tab.dispatchWindow("unhandledrejection", { reason: new Error("async boot fail for alice@example.com") });
+
+    // 5. Vite preload error with relative path query secret.
+    tab.dispatchWindow("vite:preloadError", { payload: new Error("Unable to preload CSS for /assets/lazy.css?k=secret") });
+
+    // 6. Excess early error past the 5-error cap is dropped before boot.
+    analytics.captureError(new Error("sixth early error"), { stage: "overflow" });
+
+    // Now finish page load and settle PostHog boot.
+    tab.dispatchWindow("load");
+    await settle();
+
+    const sent = latest().sent.filter((event) => event !== null && event.event === "$exception");
+    expect(sent).toHaveLength(5);
+
+    const listOf = (index: number) => (sent[index]?.properties.$exception_list as { type: string; value: string; mechanism: { type: string; handled: boolean } }[] | undefined)?.[0];
+    expect(listOf(0)).toMatchObject({ type: "TypeError", mechanism: { type: "onerror", handled: false } });
+    expect(listOf(1)).toMatchObject({ type: "ResourceLoadError", value: "Failed to load script https://example.com/assets/app.js", mechanism: { type: "onresourceerror", handled: false } });
+    expect(listOf(2)).toMatchObject({ type: "ResourceLoadError", value: "Failed to load link https://example.com/styles/main.css", mechanism: { type: "onresourceerror", handled: false } });
+    expect(listOf(3)).toMatchObject({ type: "Error", mechanism: { type: "onunhandledrejection", handled: false } });
+    expect(listOf(4)).toMatchObject({ type: "Error", mechanism: { type: "vite:preloadError", handled: false } });
+
+    const serialized = JSON.stringify(sent);
+    expect(serialized).not.toContain("bob@example.com");
+    expect(serialized).not.toContain("alice@example.com");
+    expect(serialized).not.toContain("secret-doc");
+    expect(serialized).not.toContain("token=abc");
+    expect(serialized).not.toContain("token=secret");
+    expect(serialized).not.toContain("k=secret");
+    expect(serialized).not.toContain("Script error.");
+    expect(serialized).not.toContain("third-party.invalid");
+    expect(serialized).not.toContain("sixth early error");
+    expect(sent[0]?.properties.$current_url).toBe("https://example.com/library/*");
+    expect(listOf(4)?.value).toBe("Unable to preload CSS for /assets/lazy.css");
+  });
+
+  test("captureError works before and after boot, respects the 5-per-page cap, and avoids double-capturing runtime errors after boot", async () => {
+    const tab = page({ href: "https://example.com/app", zone: "America/New_York", regionUrl: false, readyState: "loading" });
+    const analytics = createAnalytics({ ...base, preset: "app", regionUrl: false });
+
+    analytics.captureError(new Error("before boot"), { boundary: "hydrate", user: "a@example.com" });
+    tab.dispatchWindow("load");
+    await settle();
+
+    // Runtime window.error and unhandledrejection after boot are handed off to PostHog's exception-autocapture.
+    tab.dispatchWindow("error", { target: tab.win, error: new Error("post-boot runtime error") });
+    tab.dispatchWindow("unhandledrejection", { reason: new Error("post-boot rejection") });
+
+    // Post-boot captureError, first-party resource errors and vite:preloadError continue reporting cleanly.
+    analytics.captureError(new Error("after boot"), { boundary: "canvas" });
+    tab.dispatchWindow("error", { target: { tagName: "SCRIPT", src: "/assets/lazy-chunk.js" } });
+    tab.dispatchWindow("vite:preloadError", { payload: new Error("chunk 404") });
+    analytics.captureError(new Error("fifth error"), { boundary: "worker" });
+    analytics.captureError(new Error("sixth error dropped by per-page cap"), { boundary: "worker" });
+
+    const sent = latest().sent.filter((event) => event !== null && event.event === "$exception");
+    expect(sent).toHaveLength(5);
+    expect(sent[0]?.properties).toMatchObject({ boundary: "hydrate", user: "[email]" });
+    expect(sent[1]?.properties).toMatchObject({ boundary: "canvas" });
+    expect(JSON.stringify(sent)).not.toContain("post-boot runtime error");
+    expect(JSON.stringify(sent)).not.toContain("post-boot rejection");
+    expect(JSON.stringify(sent)).not.toContain("sixth error dropped");
+  });
+
+  test("opted-out users and traffic preset drop early errors and suppress captureError", async () => {
+    const tab = page({ href: "https://example.com/?analytics=off", zone: "America/New_York", regionUrl: false, readyState: "loading" });
+    const optedOut = createAnalytics({ ...base, preset: "app", regionUrl: false });
+    tab.dispatchWindow("error", { target: tab.win, error: new Error("early error while opted out") });
+    optedOut.captureError(new Error("manual error while opted out"));
+    tab.dispatchWindow("load");
+    await settle();
+    optedOut.captureError(new Error("post-boot error while opted out"));
+    expect(latest().sent.filter((event) => event !== null && event.event === "$exception")).toHaveLength(0);
+
+    // Opting out before boot finishes discards any already-buffered early errors.
+    afterEachReset();
+    const tab2 = page({ href: "https://example.com/", zone: "America/New_York", regionUrl: false, readyState: "loading" });
+    const laterOptOut = createAnalytics({ ...base, preset: "app", regionUrl: false });
+    tab2.dispatchWindow("error", { target: tab2.win, error: new Error("buffered before opt out") });
+    laterOptOut.choose("all", "no");
+    tab2.dispatchWindow("load");
+    await settle();
+    expect(latest().sent.filter((event) => event !== null && event.event === "$exception")).toHaveLength(0);
+
+    // Traffic preset never buffers or sends exceptions.
+    afterEachReset();
+    const tab3 = page({ href: "https://example.com/", zone: "America/New_York", regionUrl: false, readyState: "loading" });
+    const traffic = createAnalytics({ ...base, preset: "traffic", regionUrl: false });
+    tab3.dispatchWindow("error", { target: tab3.win, error: new Error("traffic error") });
+    traffic.captureError(new Error("traffic manual error"));
+    tab3.dispatchWindow("load");
+    await settle();
+    expect(latest().sent.filter((event) => event !== null && event.event === "$exception")).toHaveLength(0);
+
+    // Locked-down browser where cookies and storage throw: in-memory opt-out still holds on this page.
+    afterEachReset();
+    const tab4 = page({ href: "https://example.com/", zone: "America/New_York", regionUrl: false, readyState: "loading" });
+    const blocked = {
+      getItem: () => { throw new Error("blocked"); },
+      setItem: () => { throw new Error("blocked"); },
+      removeItem: () => { throw new Error("blocked"); },
+    };
+    setGlobal("localStorage", blocked);
+    setGlobal("sessionStorage", blocked);
+    Object.defineProperty(document, "cookie", {
+      get: () => { throw new Error("blocked"); },
+      set: () => { throw new Error("blocked"); },
+      configurable: true,
+    });
+    const locked = createAnalytics({ ...base, preset: "app", regionUrl: false });
+    tab4.dispatchWindow("error", { target: tab4.win, error: new Error("before locked opt-out") });
+    locked.choose("all", "no");
+    locked.captureError(new Error("after locked opt-out"));
+    tab4.dispatchWindow("load");
+    await settle();
+    locked.captureError(new Error("post-boot after locked opt-out"));
+    expect(latest().sent.filter((event) => event !== null && event.event === "$exception")).toHaveLength(0);
+  });
+
+  test("markActivity, clearActivity and consumeUncleanActivity follow the consent policy and clear on unload or opt-out", async () => {
+    // Persistent US session: marks activity, survives simulated crash, consumed once on next load.
+    const tab = page({ href: "https://example.com/", zone: "America/New_York", regionUrl: false });
+    const analytics = createAnalytics({ ...base, preset: "app", regionUrl: false });
+    // Before policy resolves, markActivity does not write to sessionStorage.
+    expect(analytics.markActivity("too_early")).toBe(false);
+    expect(tab.session.size).toBe(0);
+    await settle();
+
+    expect(analytics.markActivity("export_timeline", { format: "mp4" })).toBe(true);
+    expect(tab.session.has("example-activity")).toBe(true);
+
+    // Clean hide clears the breadcrumb.
+    tab.setVisibility("hidden");
+    expect(tab.session.has("example-activity")).toBe(false);
+    tab.setVisibility("visible");
+
+    // Simulate unclean crash: reload with the breadcrumb still in sessionStorage.
+    expect(analytics.markActivity("export_timeline", { format: "mp4" })).toBe(true);
+    const persisted = tab.session.get("example-activity");
+    expect(persisted).toBeDefined();
+
+    afterEachReset();
+    const reloaded = page({
+      href: "https://example.com/",
+      zone: "America/New_York",
+      regionUrl: false,
+      session: { "example-activity": persisted ?? "" },
+    });
+    const next = createAnalytics({ ...base, preset: "app", regionUrl: false });
+    const crash = next.consumeUncleanActivity();
+    expect(crash).toMatchObject({ activity: "export_timeline", meta: { format: "mp4" } });
+    expect(reloaded.session.has("example-activity")).toBe(false);
+    expect(next.consumeUncleanActivity()).toBeUndefined();
+
+    // Choosing analytics=no clears any active breadcrumb immediately.
+    await settle();
+    expect(next.markActivity("render_frame")).toBe(true);
+    expect(reloaded.session.has("example-activity")).toBe(true);
+    next.choose("all", "no");
+    expect(reloaded.session.has("example-activity")).toBe(false);
+    expect(next.markActivity("render_frame")).toBe(false);
+
+    // EU cookieless before consent: strictly disabled, zero sessionStorage writes.
+    afterEachReset();
+    const euTab = page({ href: "https://example.com/", zone: "Europe/Berlin", region: { country: "DE", region_group: "eu", gpc: false } });
+    const eu = createAnalytics({ ...base, preset: "app" });
+    await settle();
+    expect(eu.markActivity("export_timeline")).toBe(false);
+    expect(euTab.session.size).toBe(0);
+    // After EU yes, persistent mode allows markActivity.
+    eu.choose("all", "yes");
+    await settle();
+    expect(eu.markActivity("export_timeline")).toBe(true);
+    expect(euTab.session.has("example-activity")).toBe(true);
+    eu.clearActivity();
+    expect(euTab.session.has("example-activity")).toBe(false);
+
+    // Traffic preset never touches sessionStorage.
+    afterEachReset();
+    const trafficTab = page({ href: "https://example.com/", zone: "America/New_York", regionUrl: false, session: { "example-activity": persisted ?? "" } });
+    const traffic = createAnalytics({ ...base, preset: "traffic", regionUrl: false });
+    await settle();
+    expect(traffic.markActivity("export_timeline")).toBe(false);
+    expect(traffic.consumeUncleanActivity()).toBeUndefined();
+    traffic.clearActivity();
+    expect(trafficTab.session.has("example-activity")).toBe(true);
   });
 });
 

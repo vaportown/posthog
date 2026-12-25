@@ -3,7 +3,7 @@
  * joins billing to the signed-in person, Stripe billing events, the app and CLI wire format, served downloads and
  * erasure. Nothing here reads a request body it was not handed, logs, or sends an email address.
  */
-import { refLabel } from "./attribution.js";
+import { cleanText, refLabel } from "./attribution.js";
 import { SCHEMA, SERVER_EVENTS, type Props, type ServerEvent } from "./events.js";
 import { bag, count, decimalsOf, hmacHex, later, sha256Hex, UUID, uuidV5, type Bag } from "./internal.js";
 import { REGION_TABLE, regionResponse, type RegionGroup, type RegionResponse } from "./policy.js";
@@ -44,6 +44,17 @@ export function regionScript(region: RegionResponse): string {
 
 // --- Capture ---------------------------------------------------------------------------------------------------
 
+export type ServerCaptureError = Readonly<{
+  /** Why delivery failed: a non-2xx HTTP status, a fetch/network/timeout error, or an input builder error. */
+  kind: "http" | "network" | "input";
+  /** The event name, when known. Never includes payload properties, tokens or distinct IDs. */
+  event?: string;
+  /** HTTP status code when `kind === "http"`. */
+  status?: number;
+  /** Concise sanitized error message with tokens, emails and query secrets removed. */
+  message: string;
+}>;
+
 export type ServerConfig = Readonly<{
   /** The project's public token. Empty or missing: nothing is sent. */
   token: string | undefined;
@@ -53,6 +64,11 @@ export type ServerConfig = Readonly<{
   host?: string;
   timeoutMs?: number;
   fetch?: typeof fetch;
+  /**
+   * Optional diagnostic callback invoked when capture fails (non-2xx HTTP response, network/timeout error or input
+   * builder failure). Receives sanitized metadata only; errors thrown by the callback are caught.
+   */
+  onError?: (error: ServerCaptureError) => void;
 }>;
 
 export type Capture = Readonly<{
@@ -100,9 +116,22 @@ export async function captureBody(config: ServerConfig, input: Capture): Promise
   };
 }
 
+const SERVER_EMAIL = /[^\s@<>()"',;:]{1,64}@[^\s@<>()"',;:]{1,255}\.[a-z]{2,}/giu;
+const SERVER_BEARER = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu;
+
+function sanitizeCaptureError(error: unknown, token: string | undefined): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "Unknown capture error";
+  let text = cleanText(raw).replace(SERVER_EMAIL, "[email]").replace(SERVER_BEARER, "Bearer [redacted]");
+  if (token !== undefined && token !== "") text = text.split(token).join("[redacted]");
+  const trimmed = text.trim();
+  if (trimmed === "") return "Unknown capture error";
+  return trimmed.length > 200 ? `${trimmed.slice(0, 199)}…` : trimmed;
+}
+
 /**
- * Sends one event after the response (`waitUntil`), with a deadline; a failure is silent. Pass a function to build
- * the event only when it will be sent: anything it throws is caught with the rest.
+ * Sends one event after the response (`waitUntil`), with a deadline; delivery failures never reject the caller and are
+ * reported to `config.onError` when provided. Pass a function to build the event only when it will be sent: anything it
+ * throws is caught and reported through the same callback.
  */
 export function capture(
   config: ServerConfig,
@@ -115,15 +144,50 @@ export function capture(
     return Promise.resolve();
   }
   const send = config.fetch ?? fetch;
+  const report = (error: ServerCaptureError) => {
+    if (config.onError === undefined) return;
+    try {
+      config.onError(error);
+    } catch {
+      // Diagnostic callbacks never fail the request capture rides on.
+    }
+  };
   return later(waitUntil, config.timeoutMs ?? 3000, async (signal) => {
-    const event = await (typeof input === "function" ? input() : input);
-    if (event === undefined) return;
-    await send(`${(config.host ?? "https://us.i.posthog.com").replace(/\/$/u, "")}${CAPTURE_PATH}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(await captureBody(config, event)),
-      signal,
-    });
+    let event: Capture | undefined;
+    let body: string;
+    try {
+      event = await (typeof input === "function" ? input() : input);
+      if (event === undefined) return;
+      body = JSON.stringify(await captureBody(config, event));
+    } catch (error) {
+      report({
+        kind: "input",
+        ...(event === undefined ? {} : { event: event.event }),
+        message: sanitizeCaptureError(error, config.token),
+      });
+      return;
+    }
+    let response: Response;
+    try {
+      response = await send(`${(config.host ?? "https://us.i.posthog.com").replace(/\/$/u, "")}${CAPTURE_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        signal,
+      });
+    } catch (error) {
+      report({ kind: "network", event: event.event, message: sanitizeCaptureError(error, config.token) });
+      return;
+    }
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      report({
+        kind: "http",
+        event: event.event,
+        status: response.status,
+        message: `PostHog capture failed with HTTP ${String(response.status)}`,
+      });
+    }
   });
 }
 
